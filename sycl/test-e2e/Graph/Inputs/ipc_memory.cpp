@@ -119,14 +119,6 @@ int countMismatches(const int *Got, const std::string &Name) {
   return Errors;
 }
 
-void printSnapshot(queue &Queue, int *Data, int *Snapshot, const char *Label) {
-  Queue.memcpy(Snapshot, Data, N * sizeof(int)).wait_and_throw();
-  std::cout << Label << ": ";
-  for (int I = 0; I < 8; ++I)
-    std::cout << Snapshot[I] << " ";
-  std::cout << std::endl;
-}
-
 int producer(const std::string &Exe, const std::string &CommsFile) {
   queue Queue{property::queue::in_order{}};
   context Ctx = Queue.get_context();
@@ -144,19 +136,12 @@ int producer(const std::string &Exe, const std::string &CommsFile) {
 
   int *Data = malloc_device<int>(N, Queue);
   int *Snapshot = malloc_host<int>(N, Queue);
-  Queue.parallel_for(range<1>{N},
-                     [=](id<1> Idx) { Data[Idx] = static_cast<int>(Idx); })
-      .wait_and_throw();
-  printSnapshot(Queue, Data, Snapshot, "Producer before export");
-
   auto Handle = ipc_memory::get(Data, Ctx);
-  printSnapshot(Queue, Data, Snapshot, "Producer after get");
-  Queue.parallel_for(range<1>{N},
-                     [=](id<1> Idx) { Data[Idx] = static_cast<int>(Idx); })
-      .wait_and_throw();
-  printSnapshot(Queue, Data, Snapshot, "Producer after reinitialization");
-  auto SecondHandle = ipc_memory::get(Data, Ctx);
-  printSnapshot(Queue, Data, Snapshot, "Producer after second get");
+  recordAndReplay(Queue, 1, [&] {
+    Queue.parallel_for(range<1>{N},
+                       [=](id<1> Idx) { Data[Idx] = static_cast<int>(Idx); });
+  });
+
   ipc::handle_data_t HandleData = Handle.data();
   std::ofstream{CommsFile, std::ios::binary}.write(
       reinterpret_cast<const char *>(HandleData.data()), HandleData.size());
@@ -164,7 +149,6 @@ int producer(const std::string &Exe, const std::string &CommsFile) {
   std::string Cmd = Exe + " consumer";
   std::cout << "Spawning: " << Cmd << "\n";
   int Rc = std::system(Cmd.c_str());
-  printSnapshot(Queue, Data, Snapshot, "Producer after consumer");
   int Errors = 0;
   if (Rc != 0) {
     std::cerr << "Consumer process failed, raw status " << Rc << "\n";
@@ -180,7 +164,6 @@ int producer(const std::string &Exe, const std::string &CommsFile) {
     Errors = countMismatches(Snapshot, "Producer");
   }
 
-  ipc_memory::put(SecondHandle, Ctx);
   ipc_memory::put(Handle, Ctx);
   std::remove(CommsFile.c_str());
   free(Snapshot, Queue);
@@ -204,12 +187,11 @@ int consumer(const std::string &CommsFile) {
   int *Data =
       static_cast<int *>(ipc_memory::open(HandleData, Ctx, Queue.get_device()));
   int *Snapshot = malloc_host<int>(N, Queue);
-  printSnapshot(Queue, Data, Snapshot, "Consumer after import");
 
-  for (int I = 0; I < ConsumerReplays; ++I) {
+  recordAndReplay(Queue, ConsumerReplays, [&] {
     Queue.parallel_for(range<1>{N}, [=](id<1> Idx) { Data[Idx] += 1; });
-  }
-  printSnapshot(Queue, Data, Snapshot, "Consumer after increments");
+    Queue.memcpy(Snapshot, Data, N * sizeof(int));
+  });
   int Errors = countMismatches(Snapshot, "Consumer");
 
   free(Snapshot, Queue);
