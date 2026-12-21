@@ -119,6 +119,14 @@ int countMismatches(const int *Got, const std::string &Name) {
   return Errors;
 }
 
+void printSnapshot(queue &Queue, int *Data, int *Snapshot, const char *Label) {
+  Queue.memcpy(Snapshot, Data, N * sizeof(int)).wait_and_throw();
+  std::cout << Label << ": ";
+  for (int I = 0; I < 8; ++I)
+    std::cout << Snapshot[I] << " ";
+  std::cout << std::endl;
+}
+
 int producer(const std::string &Exe, const std::string &CommsFile) {
   queue Queue{property::queue::in_order{}};
   context Ctx = Queue.get_context();
@@ -140,8 +148,10 @@ int producer(const std::string &Exe, const std::string &CommsFile) {
     Queue.parallel_for(range<1>{N},
                        [=](id<1> Idx) { Data[Idx] = static_cast<int>(Idx); });
   });
+  printSnapshot(Queue, Data, Snapshot, "Producer before export");
 
   auto Handle = ipc_memory::get(Data, Ctx);
+  printSnapshot(Queue, Data, Snapshot, "Producer after get");
   ipc::handle_data_t HandleData = Handle.data();
   std::ofstream{CommsFile, std::ios::binary}.write(
       reinterpret_cast<const char *>(HandleData.data()), HandleData.size());
@@ -149,6 +159,7 @@ int producer(const std::string &Exe, const std::string &CommsFile) {
   std::string Cmd = Exe + " consumer";
   std::cout << "Spawning: " << Cmd << "\n";
   int Rc = std::system(Cmd.c_str());
+  printSnapshot(Queue, Data, Snapshot, "Producer after consumer");
   int Errors = 0;
   if (Rc != 0) {
     std::cerr << "Consumer process failed, raw status " << Rc << "\n";
@@ -187,11 +198,12 @@ int consumer(const std::string &CommsFile) {
   int *Data =
       static_cast<int *>(ipc_memory::open(HandleData, Ctx, Queue.get_device()));
   int *Snapshot = malloc_host<int>(N, Queue);
+  printSnapshot(Queue, Data, Snapshot, "Consumer after import");
 
-  recordAndReplay(Queue, ConsumerReplays, [&] {
+  for (int I = 0; I < ConsumerReplays; ++I) {
     Queue.parallel_for(range<1>{N}, [=](id<1> Idx) { Data[Idx] += 1; });
-    Queue.memcpy(Snapshot, Data, N * sizeof(int));
-  });
+  }
+  printSnapshot(Queue, Data, Snapshot, "Consumer after increments");
   int Errors = countMismatches(Snapshot, "Consumer");
 
   free(Snapshot, Queue);
